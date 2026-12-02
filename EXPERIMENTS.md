@@ -256,12 +256,116 @@ effect is still a result: say so and say why.
 ## Meeting 4 — Editing training photos
 
 - **Question:** Does the classifier need new cats or new backgrounds?
-- **Background prompts and outpainting scales tried:**
+- **Background prompts and outpainting scales tried:** Using `stable-diffusion-v1-5/stable-diffusion-inpainting` (`sd15`, `dpm` scheduler, `steps=30`, `effective_steps=30`, `guidance=7.5`, `seed=1000`, `size=512`, negative prompt `"illustration, painting, cartoon, text, watermark, multiple cats, deformed animal, extra limbs, picture frame"`), we constructed five 110-image pools across two pixel-preserving editing modes:
+  - **`inpaint` (`m4-background-one`, `m4-backgrounds`):** Replaces only the background outside the Oxford-IIIT Pet segmentation trimap (`TRIMAP_PET`), then composites the original cat pixels back via `keep_cat()` with a 2-px Gaussian-blurred mask edge so the cat itself remains real and unchanged. Because `Egyptian_Mau_165` has a broken trimap (`pet_share = 0.0 < MIN_PET_SHARE = 0.02`), it is automatically skipped, leaving **14** source photos. Comparing 1 fixed background prompt against 4 diverse prompts directly tests for **background shortcut learning**.
+  - **`outpaint` (`m4-outpaint-1.25`, `m4-outpaint-1.5`, `m4-outpaint-2.0`):** Shrinks each original training photo into the centre of the 512×512 canvas by factor `outpaint_scale` (`inner = round(512 / scale)` → `410`, `341`, and `256` px, reducing the original photo to `64%`, `44%`, and `25%` of the frame area), inpaints the surrounding border with an 8-px blend overlap, and pastes the inner original photo back intact via `paste_back()`. Because outpainting does not require trimaps, it uses all **15** Egyptian Mau training photos (including `Egyptian_Mau_165`).
+
+  | Pool | Mode | Setting / Prompts | Source Photos Used | Usable / Total (`manifest.jsonl`) | `safety_blocked` |
+  | --- | --- | --- | ---: | ---: | ---: |
+  | `m4-background-one` | `inpaint` | 1 prompt: *"a natural photo of a spotted Egyptian Mau cat sitting on a cozy beige fabric sofa in a sunlit living room"* (`strength=1.0`) | 14 (`Egyptian_Mau_165` skipped) | 103 / 110 | 7 (`#29, #43, #50, #57, #71, #85, #101`) |
+  | `m4-backgrounds` | `inpaint` | 4 cycling prompts: (1) beige fabric sofa in sunlit living room, (2) wooden windowsill overlooking a green garden, (3) patterned rug on hardwood floor, (4) outdoor stone patio surrounded by plants (`strength=1.0`) | 14 (`Egyptian_Mau_165` skipped) | 109 / 110 | 1 (`#34`) |
+  | `m4-outpaint-1.25` | `outpaint` | `outpaint_scale = 1.25` (1 prompt: *"a candid natural photograph of a spotted Egyptian Mau cat in a realistic home interior, natural lighting"*) | 15 (all) | 109 / 110 | 1 (`#52`) |
+  | `m4-outpaint-1.5` | `outpaint` | `outpaint_scale = 1.5` (same 1 interior prompt) | 15 (all) | 110 / 110 | 0 |
+  | `m4-outpaint-2.0` | `outpaint` | `outpaint_scale = 2.0` (same 1 interior prompt) | 15 (all) | 110 / 110 | 0 |
+
 - **Commands:**
-- **Contact sheets:**
+  ```bash
+  # Generation commands (executed on GPU to create pools/m4-*)
+  uv run synth-generate --name m4-background-one --mode inpaint \
+    --prompt "a natural photo of a spotted Egyptian Mau cat sitting on a cozy beige fabric sofa in a sunlit living room" \
+    --negative-prompt "illustration, painting, cartoon, text, watermark, multiple cats, deformed animal, extra limbs, picture frame"
+
+  uv run synth-generate --name m4-backgrounds --mode inpaint \
+    --prompt "a natural photo of a spotted Egyptian Mau cat on a cozy beige fabric sofa in a sunlit living room" \
+    --prompt "a natural photo of a spotted Egyptian Mau cat sitting on a wooden windowsill overlooking a green garden" \
+    --prompt "a natural photo of a spotted Egyptian Mau cat resting on a patterned rug on a hardwood floor" \
+    --prompt "a natural photo of a spotted Egyptian Mau cat outdoors on a stone patio surrounded by plants" \
+    --negative-prompt "illustration, painting, cartoon, text, watermark, multiple cats, deformed animal, extra limbs, picture frame"
+
+  for sc in 1.25 1.5 2.0; do
+    uv run synth-generate --name m4-outpaint-$sc --mode outpaint --outpaint-scale $sc \
+      --prompt "a candid natural photograph of a spotted Egyptian Mau cat in a realistic home interior, natural lighting" \
+      --negative-prompt "illustration, painting, cartoon, text, watermark, multiple cats, deformed animal, extra limbs, picture frame"
+  done
+
+  # Classifier training (5 seeds each)
+  uv run synth-train --name m4-background-one --method synthetic --pool m4-background-one --tag mode=inpaint --tag prompts=1
+  uv run synth-train --name m4-backgrounds --method synthetic --pool m4-backgrounds --tag mode=inpaint --tag prompts=4
+  for sc in 1.25 1.5 2.0; do
+    uv run synth-train --name m4-outpaint-$sc --method synthetic --pool m4-outpaint-$sc --tag mode=outpaint --tag scale=$sc
+  done
+
+  # Dual final test evaluation (best inpaint + best outpaint selected on validation)
+  uv run synth-test --run m4-backgrounds
+  uv run synth-test --run m4-outpaint-1.25
+  ```
+
+- **Contact sheets (compared against the 15 real Egyptian Mau training photos and red mask overlays):**
+  - **Cat pixel preservation & mask quality (`inpaint`):** Across both inpainting sheets, the left tile shows the red editable mask overlay (`overlay()`). Inside the unmasked cat silhouette, the original cat pixels (spots, eyes, whiskers, and pose) remain strictly untouched thanks to `keep_cat()`. At the same time, inpainting cleanly erases source background artifacts that persisted in low-strength `img2img` and all `outpaint` pools — `"Helmi"` (`#2`, `#16`), `"© Chanan"` (`#5`, `#19`), and the wire-mesh cage (`#6`, `#20`) disappear completely. Minor trimap boundary quirks remain: `#0`/`#14` (`Egyptian_Mau_104`) masks out the red collar under the chin, and `#10` (`Egyptian_Mau_154`) is such a tight face close-up that almost no background pixels are available to repaint.
+  - **Inpaint pools:**
+    - [`pools/m4-background-one/contact-sheet.jpg`](pools/m4-background-one/contact-sheet.jpg) (1 sofa prompt, 14 sources): Replaces every background with beige/brown living-room sofas and cushions, but suffers heavily from **coat-pattern bleeding into the background (~10–11/24, ~42–46%)** — most blatantly `#11` (the entire sofa turns into leopard-spotted fabric), `#7` and `#21` (`Egyptian_Mau_144`, where the upside-down cat's spotted torso bloats into a huge arched furry mass), `#8` and `#22` (spotted hindquarters expand outward across the sofa), `#6` and `#20` (extra spotted legs/tails bleed into the couch), `#5` (spotted pattern bleeds onto the foreground blanket), `#0`/`#14`, `#13`, and `#18`. **Second-cat / extra-head hallucinations (~3–4/24, ~13–17%)** also appear despite `multiple cats` in the negative prompt: `#1` sprouts a tiny kitten head between the cat's front legs, `#18` grows extra cat ears/head above the original head, and `#7`/`#21` warp the upside-down cat into a merged double-cat body. **Safety blocks:** `7/110` (`6.4%`) across the full pool (5 of the 7 triggered by `Egyptian_Mau_117`, plus 1 each from `Egyptian_Mau_147` and `Egyptian_Mau_121`; none fall within `#0–#23`).
+    - [`pools/m4-backgrounds/contact-sheet.jpg`](pools/m4-backgrounds/contact-sheet.jpg) (4 prompts, 14 sources): Clearly improves visual scene diversity, placing the real cats onto sunlit sofas (`#0`, `#4`, `#8`, `#12`, `#16`, `#20`), wooden windowsills (`#1`, `#5`, `#9`, `#13`, `#17`, `#21`), patterned rugs/hardwood (`#2`, `#6`, `#10`, `#14`, `#18`, `#22`), and outdoor garden patios (`#3`, `#7`, `#11`, `#15`, `#19`, `#23`). **Coat-pattern bleeding drops slightly (~8–9/24, ~33–38%)** — still visible on `#7`/`#21`, `#8`/`#22`, `#6`, `#18`, `#19`, and `#0`/`#14`, whereas high-contrast outdoor greenery and wooden windowsills (`#3`, `#5`, `#9`, `#11`, `#15`, `#17`, `#23`) suppress fur-bleeding noticeably better than beige sofas. **Second-cat / extra-body hallucinations remain ~3–4/24 (~13–17%)** (`#7`/`#21`, `#18` extra head above the cat, `#16` extra furry haunch, `#20` blurred cat-like shape beneath the cat). **Safety blocks:** only `1/110` (`0.9%`, index `#34`).
+  - **Outpaint sweep (`15` sources, including `Egyptian_Mau_165` at `#12`):** Because `paste_back()` restores the entire original photo inside the centre box, source watermarks (`#2`/`#17`, `#5`/`#20`) and cage bars (`#6`/`#21`) are preserved verbatim. **Second-cat hallucinations are essentially 0/24 (0%)**, and **coat-pattern bleeding is rare (~1–3/24, ~4–13%)** (e.g., `#23` spotted border at `1.25`, `#10` synthesized spotted shoulders below the face close-up at `1.5`/`2.0`, `#11` spotted cushion trim at `1.5`, `#18` spotted bedspread at `2.0`). Instead, outpainting is dominated by **framed-picture / wall-print artifacts** — especially on studio-backdrop photos — despite `picture frame` in the negative prompt:
+    - [`pools/m4-outpaint-1.25/contact-sheet.jpg`](pools/m4-outpaint-1.25/contact-sheet.jpg) (`scale=1.25`, `1/110` `safety_blocked` at `#52`): **~11/24 (~46%)** of images are turned into framed pictures, wall canvases, or decorative borders (`#2` wooden frame, `#4` matted print, `#5` mounted photo on brick wall, `#7` framed mint print, `#13` holly border, `#14` black-and-white patterned frame, `#17` ornate frame, `#19` canvas on brick wall, `#20` floral frame, `#22` rattan frame, `#23` spotted frame). Natural indoor scenes (`#0`/`#15`, `#1`/`#16`, `#3`/`#18`, `#6`/`#21`, `#9`, `#10`, `#11`) extend relatively seamlessly.
+    - [`pools/m4-outpaint-1.5/contact-sheet.jpg`](pools/m4-outpaint-1.5/contact-sheet.jpg) (`scale=1.5`, `0/110` `safety_blocked`): **~10/24 (~42%)** become framed pictures or wall canvases (`#2`, `#4`, `#5`, `#7`, `#14`, `#17`, `#19`, `#20`, `#22` resting on a wooden floor, plus `#13` boxed into a wicker basket). The cat is visibly smaller (`44%` area), while natural indoor scenes (`#0`/`#15`, `#1`/`#16`, `#3`/`#18`, `#6`/`#21`, `#8`/`#23`, `#9`) gain wider room context.
+    - [`pools/m4-outpaint-2.0/contact-sheet.jpg`](pools/m4-outpaint-2.0/contact-sheet.jpg) (`scale=2.0`, `0/110` `safety_blocked`): **~7–8/24 (~29–33%)** become explicit wall canvases/posters (`#4` bedroom wall print with lamps, `#7` framed print on wallpaper, `#17` blue canvas next to a houseplant, `#19` canvas under a ceiling lamp, `#22` slanted wall poster), while several other studio shots (`#2`, `#5`, `#11`, `#20`) paste the rectangular source photo awkwardly onto dark armchairs/sofas with visible square seams. Crucially, at `2.0×` the real photo occupies only `25%` of the canvas (`256×256` px), making the Egyptian Mau cat tiny and low-resolution after `TRAIN_TRANSFORM` crops to `224×224`.
+
+  **Estimated frequency of the 4 editing failure modes:**
+
+  | Failure Mode | `m4-background-one` | `m4-backgrounds` | `m4-outpaint-1.25` | `m4-outpaint-1.5` | `m4-outpaint-2.0` |
+  | --- | --- | --- | --- | --- | --- |
+  | 1. Coat-pattern bleeding into background | High (~10–11/24, ~44%) | Moderate–High (~8–9/24, ~35%) | Low (~1–2/24, ~6%) | Low (~2/24, ~8%) | Low (~2–3/24, ~10%) |
+  | 2. Second cat / extra head in background | Moderate (~3–4/24, ~15%) | Moderate (~3–4/24, ~15%) | None (0/24) | None (0/24) | None (0/24) |
+  | 3. Framed picture / wall-print artifact | None (0/24) | None (0/24) | High (~11/24, ~46%) | High (~10/24, ~42%) | Moderate–High (~7–8/24, ~31%) |
+  | 4. `safety_blocked` (full 110-image pool) | 7 / 110 (6.4%) | 1 / 110 (0.9%) | 1 / 110 (0.9%) | 0 / 110 (0.0%) | 0 / 110 (0.0%) |
+
 - **Results on validation:**
+
+  | Run | Mode / Setting | Metric | Seed 0 | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Mean ± SD |
+  | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `m4-background-one` | `inpaint` (1 sofa prompt, 14 src) | Egyptian Mau Recall | 0.750 | 0.700 | 0.650 | 0.750 | 0.750 | **0.720 ± 0.045** |
+  | `m4-background-one` | `inpaint` (1 sofa prompt, 14 src) | Macro-F1 | 0.893 | 0.880 | 0.891 | 0.887 | 0.887 | **0.888 ± 0.005** |
+  | `m4-backgrounds` | `inpaint` (4 prompts, 14 src) | Egyptian Mau Recall | 0.800 | 0.700 | 0.650 | 0.750 | 0.750 | **0.730 ± 0.057** |
+  | `m4-backgrounds` | `inpaint` (4 prompts, 14 src) | Macro-F1 | 0.893 | 0.880 | 0.885 | 0.881 | 0.886 | **0.885 ± 0.005** |
+  | `m4-outpaint-1.25` | `outpaint` (`scale=1.25`, 15 src) | Egyptian Mau Recall | 0.650 | 0.650 | 0.650 | 0.700 | 0.750 | **0.680 ± 0.045** |
+  | `m4-outpaint-1.25` | `outpaint` (`scale=1.25`, 15 src) | Macro-F1 | 0.891 | 0.880 | 0.878 | 0.880 | 0.881 | **0.882 ± 0.005** |
+  | `m4-outpaint-1.5` | `outpaint` (`scale=1.5`, 15 src) | Egyptian Mau Recall | 0.700 | 0.650 | 0.550 | 0.650 | 0.800 | **0.670 ± 0.091** |
+  | `m4-outpaint-1.5` | `outpaint` (`scale=1.5`, 15 src) | Macro-F1 | 0.891 | 0.867 | 0.877 | 0.880 | 0.887 | **0.880 ± 0.009** |
+  | `m4-outpaint-2.0` | `outpaint` (`scale=2.0`, 15 src) | Egyptian Mau Recall | 0.700 | 0.600 | 0.600 | 0.550 | 0.650 | **0.620 ± 0.057** |
+  | `m4-outpaint-2.0` | `outpaint` (`scale=2.0`, 15 src) | Macro-F1 | 0.885 | 0.866 | 0.878 | 0.859 | 0.886 | **0.875 ± 0.012** |
+
+  ![Meeting 4 comparison](evidence/m4_comparison.png)
+
 - **What I see:**
-- **Best run of each mode, and its test result:**
+  1. **Inpainting beats oversampling modestly, while outpainting hurts monotonically:** Replacing backgrounds around the 14 real cats (`m4-backgrounds`: `0.730 ± 0.057` recall; `m4-background-one`: `0.720 ± 0.045` recall) lifts validation Egyptian Mau recall by +3.0 to +4.0 pp over `m1-oversample` (`0.690 ± 0.042`), while overall Macro-F1 stays essentially flat (`0.885–0.888` vs `0.890`). In contrast, every `outpaint` scale underperforms `m1-oversample` on both metrics and degrades **monotonically** as the canvas expands (`scale` `1.25 → 1.5 → 2.0`: recall drops `0.680 → 0.670 → 0.620` and Macro-F1 drops `0.882 → 0.880 → 0.875`). Outpainting gives the worst of both worlds: it preserves all original background artifacts (watermarks, cages, studio backdrops), surrounds nearly half of the images with picture-frame/wall-canvas boundaries, and shrinks the cat itself to as little as 25% of the frame area at `2.0×`, starving the classifier of fine spotted-coat detail.
+  2. **Shortcut learning (`m4-background-one` vs. `m4-backgrounds`):** Using a single repeated sofa prompt (`m4-background-one`) did **not** cause a catastrophic shortcut collapse on validation (`0.720 ± 0.045` recall, `0.888 ± 0.005` Macro-F1) compared with 4 diverse prompts (`m4-backgrounds`: `0.730 ± 0.057` recall, `0.885 ± 0.005` Macro-F1) — Seeds 1–4 yield identical recall in both runs, with `m4-backgrounds` gaining +1.0 pp via Seed 0 (`0.800` vs `0.750`). Two factors prevented severe shortcutting: SD 1.5 still varies sofa colour, texture, and lighting across seeds, and the 15 real non-sofa training photos plus `TRAIN_TRANSFORM` random crops force the CNN to keep using cat features. Nevertheless, the single-prompt pool shows clear practical downsides: higher fur-bleeding into beige sofa fabrics (~44% vs ~35%), 7× more `safety_blocked` rejections (`7/110` vs `1/110`), and a persistent beige-indoor bias, making `m4-backgrounds` the cleaner and stronger inpainting pool.
+  3. **Huge ceiling below new-cat generation:** Most importantly, even the best Meeting 4 editing pool (`m4-backgrounds`, `0.730` recall, `0.885` Macro-F1) trails pure new-cat generation (`m2-base`: `0.840` recall, `0.910` Macro-F1) and high-strength `img2img` (`m3-img2img-str0.9`: `0.840` recall, `0.911` Macro-F1) by **11.0 pp in validation recall** and **2.5–2.6 pp in Macro-F1**. Keeping the exact same 14 real cat silhouettes and poses caps what background editing can teach the classifier.
+
+- **Best run of each mode, and its test result:** Based on validation, I select **`m4-backgrounds`** (best `inpaint`: `0.730 ± 0.057` recall, `0.885 ± 0.005` Macro-F1, `109/110` usable) and **`m4-outpaint-1.25`** (best `outpaint`: `0.680 ± 0.045` recall, `0.882 ± 0.005` Macro-F1, lowest seed variance) and evaluate both on the held-out test set (240 photos):
+
+  | Run | Method / Pool | Metric | Seed 0 | Seed 1 | Seed 2 | Seed 3 | Seed 4 | Mean ± SD |
+  | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+  | `m1-real` | `real` (imbalanced) | Egyptian Mau Recall | 0.467 | 0.500 | 0.567 | 0.433 | 0.600 | **0.513 ± 0.069** |
+  | `m1-real` | `real` (imbalanced) | Macro-F1 | 0.843 | 0.849 | 0.880 | 0.839 | 0.864 | **0.855 ± 0.017** |
+  | `m1-oversample` | `oversample` (+55 copies) | Egyptian Mau Recall | 0.700 | 0.667 | 0.667 | 0.700 | 0.733 | **0.693 ± 0.028** |
+  | `m1-oversample` | `oversample` (+55 copies) | Macro-F1 | 0.883 | 0.882 | 0.886 | 0.875 | 0.866 | **0.878 ± 0.008** |
+  | `m1-augment-v2` | `augment` (v2: milder) | Egyptian Mau Recall | 0.633 | 0.633 | 0.667 | 0.700 | 0.667 | **0.660 ± 0.028** |
+  | `m1-augment-v2` | `augment` (v2: milder) | Macro-F1 | 0.860 | 0.869 | 0.882 | 0.883 | 0.882 | **0.875 ± 0.010** |
+  | `m2-base` | `synthetic` (`t2i`, `sd15`) | Egyptian Mau Recall | 0.800 | 0.733 | 0.733 | 0.733 | 0.733 | **0.747 ± 0.030** |
+  | `m2-base` | `synthetic` (`t2i`, `sd15`) | Macro-F1 | 0.900 | 0.908 | 0.900 | 0.908 | 0.886 | **0.900 ± 0.009** |
+  | `m3-img2img-str0.9` | `synthetic` (`img2img`, `str=0.9`) | Egyptian Mau Recall | 0.700 | 0.767 | 0.733 | 0.700 | 0.833 | **0.747 ± 0.056** |
+  | `m3-img2img-str0.9` | `synthetic` (`img2img`, `str=0.9`) | Macro-F1 | 0.883 | 0.887 | 0.883 | 0.882 | 0.888 | **0.885 ± 0.002** |
+  | `m3-ip-scale0.3` | `synthetic` (`ip-adapter`, `scale=0.3`) | Egyptian Mau Recall | 0.733 | 0.733 | 0.667 | 0.700 | 0.800 | **0.727 ± 0.049** |
+  | `m3-ip-scale0.3` | `synthetic` (`ip-adapter`, `scale=0.3`) | Macro-F1 | 0.884 | 0.878 | 0.878 | 0.891 | 0.883 | **0.883 ± 0.005** |
+  | `m4-backgrounds` | `synthetic` (`inpaint`, 4 prompts, chosen) | Egyptian Mau Recall | 0.767 | 0.733 | 0.667 | 0.767 | 0.767 | **0.740 ± 0.043** |
+  | `m4-backgrounds` | `synthetic` (`inpaint`, 4 prompts, chosen) | Macro-F1 | 0.879 | 0.874 | 0.886 | 0.891 | 0.875 | **0.881 ± 0.008** |
+  | `m4-outpaint-1.25` | `synthetic` (`outpaint`, `scale=1.25`, chosen) | Egyptian Mau Recall | 0.633 | 0.667 | 0.700 | 0.600 | 0.733 | **0.667 ± 0.053** |
+  | `m4-outpaint-1.25` | `synthetic` (`outpaint`, `scale=1.25`, chosen) | Macro-F1 | 0.848 | 0.869 | 0.886 | 0.860 | 0.874 | **0.868 ± 0.014** |
+
+- **Takeaway — answering the research question:** **The classifier primarily needs new cats (new poses, viewpoints, and individuals), not just new backgrounds.** On the held-out test set, the validation ranking holds cleanly:
+  - **New backgrounds around full-scale real cats (`m4-backgrounds`) do help over classical baselines**, lifting test Egyptian Mau recall to **`0.740 ± 0.043`** (+4.7 pp over `m1-oversample`, +22.7 pp over `m1-real`, and +1.3 pp over `m3-ip-scale0.3`) with Macro-F1 **`0.881 ± 0.008`** (+0.3 pp over `m1-oversample`). Erasing source watermarks, cages, and studio backdrops reduces background memorisation.
+  - **Canvas-expanding outpainting (`m4-outpaint-1.25`) fails**, falling below `m1-oversample` on both test recall (`0.667 ± 0.053` vs `0.693 ± 0.028`, -2.6 pp) and test Macro-F1 (`0.868 ± 0.014` vs `0.878 ± 0.008`, -1.0 pp) due to subject shrinking and picture-frame artifacts.
+  - **Crucially, background replacement still falls short of generating genuinely new cats:** `m4-backgrounds` trails `m2-base` (T2I) on test recall (`0.740 ± 0.043` vs `0.747 ± 0.030`) and drops **1.9 pp on overall 8-breed test Macro-F1** (`0.881 ± 0.008` vs `0.900 ± 0.009`), while also slightly trailing `m3-img2img-str0.9` (`0.747` recall, `0.885` Macro-F1) — and trailing both by 11.0 pp on validation recall. With only 14–15 real cats available, varying the background alone cannot supply the pose, framing, and coat-pattern diversity that full synthetic cats provide.
 
 ## Final comparison
 
