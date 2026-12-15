@@ -1,5 +1,7 @@
 # Synthetic Data Generation with Diffusion Models
 
+**Author:** Damian Tórz (album number: 502836)
+
 Starter repository for the course
 [Synthetic Data Generation with Diffusion Models](https://patrykbart.github.io/teaching/synthetic-data-generation-with-diffusion-models/).
 Every student answers the same question on the same data:
